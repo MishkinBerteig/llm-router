@@ -632,6 +632,144 @@ func TestTiersAndModelsListing(t *testing.T) {
 	}
 }
 
+// --- LM Studio's native model list -----------------------------------------
+
+// lmstudioModel is the part of an /api/v1/models entry that LM Studio clients
+// read: OpenClaw keeps `type: "llm"` entries by `key`, and skips its load call
+// when a loaded instance's context_length covers what it wants.
+type lmstudioModel struct {
+	Type             string `json:"type"`
+	Publisher        string `json:"publisher"`
+	Key              string `json:"key"`
+	DisplayName      string `json:"display_name"`
+	MaxContextLength *int   `json:"max_context_length"`
+	LoadedInstances  []struct {
+		ID     string `json:"id"`
+		Config *struct {
+			ContextLength int `json:"context_length"`
+		} `json:"config"`
+	} `json:"loaded_instances"`
+}
+
+func TestLMStudioModelsListing(t *testing.T) {
+	cfg := &Config{Audit: &Audit{Dir: t.TempDir()}, Tiers: map[string]Tier{
+		"transcribe-great": {BaseURL: "http://127.0.0.1:1/v1", Model: "w", Kind: "transcription"},
+		"instant":          {BaseURL: "http://127.0.0.1:1/v1", Model: "i", ContextLength: 262144},
+		"amazing":          {BaseURL: "http://127.0.0.1:1/v1", Model: "a", ContextLength: 524288},
+		"great":            {BaseURL: "http://127.0.0.1:1/v1", Model: "g"},
+	}}
+	srv := router(t, cfg)
+
+	get := func(path string, auth bool) (*http.Response, []byte) {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+		if auth {
+			req.Header.Set("Authorization", "Bearer "+testKey)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp, raw
+	}
+
+	resp, raw := get("/api/v1/models", false)
+	if resp.StatusCode != 401 {
+		t.Errorf("without a key: status %d: %s", resp.StatusCode, raw)
+	}
+	if got := lastOutcome(t, cfg.Audit.Dir, 1); got != "denied" {
+		t.Errorf("denied request audited as %q", got)
+	}
+
+	resp, raw = get("/api/v1/models", true)
+	if resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("status %d, type %q: %s", resp.StatusCode, resp.Header.Get("Content-Type"), raw)
+	}
+	if got := lastOutcome(t, cfg.Audit.Dir, 2); got != "ok" {
+		t.Errorf("listing audited as %q", got)
+	}
+	var list struct {
+		Models []lmstudioModel `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatalf("%v: %s", err, raw)
+	}
+	keys := []string{}
+	for _, m := range list.Models {
+		keys = append(keys, m.Key)
+	}
+	// Chat tiers only, sorted. The transcription tier has no LM Studio type.
+	if strings.Join(keys, ",") != "amazing,great,instant" {
+		t.Fatalf("keys %v", keys)
+	}
+	for _, m := range list.Models {
+		if m.Type != "llm" || m.DisplayName != m.Key || m.Publisher != "llm-router" {
+			t.Errorf("%s: type %q display %q publisher %q", m.Key, m.Type, m.DisplayName, m.Publisher)
+		}
+		if len(m.LoadedInstances) != 1 || m.LoadedInstances[0].ID != m.Key {
+			t.Errorf("%s: loaded_instances %+v", m.Key, m.LoadedInstances)
+		}
+	}
+	for i, want := range []int{524288, 0, 262144} {
+		m := list.Models[i]
+		if want == 0 {
+			// No configured window: nothing is claimed, not even a guess.
+			if m.MaxContextLength != nil || m.LoadedInstances[0].Config != nil {
+				t.Errorf("%s: advertised a window it was never given: %s", m.Key, raw)
+			}
+			continue
+		}
+		if m.MaxContextLength == nil || *m.MaxContextLength != want ||
+			m.LoadedInstances[0].Config == nil || m.LoadedInstances[0].Config.ContextLength != want {
+			t.Errorf("%s: want context %d: %s", m.Key, want, raw)
+		}
+	}
+	// The backend's own model names never reach the client.
+	for _, leak := range []string{`"a"`, `"g"`, `"i"`, `"w"`, "127.0.0.1"} {
+		if strings.Contains(string(raw), leak) {
+			t.Errorf("listing leaks %s: %s", leak, raw)
+		}
+	}
+
+	var tiers struct {
+		Tiers map[string]map[string]any `json:"tiers"`
+	}
+	_, raw = get("/_tiers", true)
+	json.Unmarshal(raw, &tiers)
+	if tiers.Tiers["amazing"]["context_length"] != float64(524288) {
+		t.Errorf("/_tiers context_length: %v", tiers.Tiers["amazing"])
+	}
+	if _, ok := tiers.Tiers["great"]["context_length"]; ok {
+		t.Errorf("/_tiers shows a context_length that was never set: %v", tiers.Tiers["great"])
+	}
+	if d := describe(cfg); !strings.Contains(d, "amazing -> http://127.0.0.1:1/v1 [a] (context 524288)") ||
+		strings.Contains(d, "[g] (") {
+		t.Errorf("describe: %s", d)
+	}
+}
+
+func TestContextLengthValidation(t *testing.T) {
+	dir := t.TempDir()
+	load := func(tier string) (*Config, error) {
+		p := filepath.Join(dir, "tiers.json")
+		body := `{"listen":"127.0.0.1:1","tiers":{"x":{"base_url":"http://127.0.0.1:2/v1","model":"m"` + tier + `}}}`
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return loadConfig(p)
+	}
+	if c, err := load(`,"context_length":131072`); err != nil || c.Tiers["x"].ContextLength != 131072 {
+		t.Errorf("chat context_length should load: %v %v", c, err)
+	}
+	if _, err := load(`,"context_length":-1`); err == nil {
+		t.Error("a negative context_length should be rejected")
+	}
+	if _, err := load(`,"kind":"transcription","context_length":4096`); err == nil {
+		t.Error("context_length on a transcription tier should be rejected")
+	}
+}
+
 // --- response_format -------------------------------------------------------
 
 func uploadWith(t *testing.T, extra ...formPart) ([]byte, string) {

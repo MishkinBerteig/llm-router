@@ -65,6 +65,12 @@ type Tier struct {
 	// audit setting. A transcription prompt carries the previous piece's
 	// transcript, so a tier may need bodies paused while the rest stay on.
 	LogBodies *bool `json:"log_bodies,omitempty"`
+	// The context window, in tokens, that the backend serves for this tier.
+	// Chat tiers only. The router does not enforce it: it is advertised on
+	// GET /api/v1/models, where LM Studio-style clients read it to budget
+	// their prompts and to decide whether the model needs loading first.
+	// Omitted: not advertised.
+	ContextLength int `json:"context_length,omitempty"`
 }
 
 const (
@@ -509,6 +515,12 @@ func loadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("tier %q has unknown kind %q (want %q or %q)",
 				name, t.Kind, kindChat, kindTranscription)
 		}
+		if t.ContextLength < 0 {
+			return nil, fmt.Errorf("tier %q has a negative context_length", name)
+		}
+		if t.ContextLength > 0 && t.transcription() {
+			return nil, fmt.Errorf("tier %q: context_length applies only to chat tiers", name)
+		}
 	}
 	if c.MaxUploadBytes < 0 {
 		return nil, fmt.Errorf("max_upload_bytes must not be negative")
@@ -556,6 +568,9 @@ func describe(c *Config) string {
 		line := fmt.Sprintf("%s -> %s [%s]", n, t.BaseURL, t.Model)
 		if t.transcription() {
 			line += " (" + kindTranscription + ")"
+		}
+		if t.ContextLength > 0 {
+			line += fmt.Sprintf(" (context %d)", t.ContextLength)
 		}
 		if t.LogBodies != nil && !*t.LogBodies {
 			line += " (bodies not logged)"
@@ -1077,8 +1092,12 @@ func newMux() *http.ServeMux {
 		defer finish(rec, start, http.StatusOK, "ok")
 		out := map[string]any{}
 		for n, t := range cfg.Tiers {
-			out[n] = map[string]any{"base_url": t.BaseURL, "model": t.Model, "kind": t.kind(),
+			tier := map[string]any{"base_url": t.BaseURL, "model": t.Model, "kind": t.kind(),
 				"log_bodies": tierBodies(t, cfg.Audit)}
+			if t.ContextLength > 0 {
+				tier["context_length"] = t.ContextLength
+			}
+			out[n] = tier
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"tiers": out})
@@ -1112,6 +1131,49 @@ func newMux() *http.ServeMux {
 		json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
 	})
 
+	// LM Studio's native model list. Clients written for LM Studio, such as
+	// OpenClaw's lmstudio provider, read it instead of /v1/models: they list
+	// the `llm` entries by `key`, and before each request they check
+	// loaded_instances[].config.context_length, asking LM Studio to load the
+	// model (POST /api/v1/models/load, which the router does not serve) when
+	// no loaded instance is large enough. So every chat tier is advertised
+	// as loaded, with its configured context_length. A tier without one
+	// still appears, but with no window to report. Transcription tiers are
+	// left out: LM Studio has no entry type for them.
+	mux.HandleFunc("/api/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		cfg := current.Load()
+		rec := record(cfg, r)
+		if !authorized(cfg, r) {
+			writeErr(w, http.StatusUnauthorized, "invalid or missing API key")
+			finish(rec, start, http.StatusUnauthorized, "denied")
+			return
+		}
+		defer finish(rec, start, http.StatusOK, "ok")
+		names := make([]string, 0, len(cfg.Tiers))
+		for n, t := range cfg.Tiers {
+			if !t.transcription() {
+				names = append(names, n)
+			}
+		}
+		sort.Strings(names)
+		models := make([]map[string]any, 0, len(names))
+		for _, n := range names {
+			instance := map[string]any{"id": n}
+			entry := map[string]any{
+				"type": "llm", "publisher": "llm-router", "key": n, "display_name": n,
+			}
+			if ctx := cfg.Tiers[n].ContextLength; ctx > 0 {
+				instance["config"] = map[string]any{"context_length": ctx}
+				entry["max_context_length"] = ctx
+			}
+			entry["loaded_instances"] = []map[string]any{instance}
+			models = append(models, entry)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"models": models})
+	})
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		cfg := current.Load()
@@ -1125,7 +1187,7 @@ func newMux() *http.ServeMux {
 		}
 		if r.Method != http.MethodPost {
 			writeErr(w, http.StatusNotFound,
-				"%s %s is not routed; this router serves GET /v1/models and POST endpoints carrying a \"model\" field",
+				"%s %s is not routed; this router serves GET /v1/models, GET /api/v1/models and POST endpoints carrying a \"model\" field",
 				r.Method, r.URL.Path)
 			finish(rec, start, http.StatusNotFound, "not_routed")
 			return

@@ -58,10 +58,10 @@ stored, the change survives a restart.
   "response_header_timeout_ms": 3600000,
   "client_api_keys": ["sk-lm-AbCdEfGh:..."],
   "tiers": {
-    "amazing": { "base_url": "http://127.0.0.1:8201/v1", "model": "some-org/Big-Model-122B" },
-    "great":   { "base_url": "http://127.0.0.1:12346/v1", "model": "great", "api_key_env": "LMSTUDIO_API_KEY" },
-    "fast":    { "base_url": "http://127.0.0.1:8123/v1", "model": "some-org/Mid-Model-27B" },
-    "instant": { "base_url": "http://127.0.0.1:8200/v1", "model": "some-org/Small-MoE-35B-A3B" },
+    "amazing": { "base_url": "http://127.0.0.1:8201/v1", "model": "some-org/Big-Model-122B", "context_length": 524288 },
+    "great":   { "base_url": "http://127.0.0.1:12346/v1", "model": "great", "api_key_env": "LMSTUDIO_API_KEY", "context_length": 131072 },
+    "fast":    { "base_url": "http://127.0.0.1:8123/v1", "model": "some-org/Mid-Model-27B", "context_length": 262144 },
+    "instant": { "base_url": "http://127.0.0.1:8200/v1", "model": "some-org/Small-MoE-35B-A3B", "context_length": 262144 },
     "transcribe-great": { "base_url": "http://127.0.0.1:8202/v1", "model": "some-org/speech-model-large", "kind": "transcription" }
   }
 }
@@ -82,6 +82,11 @@ stored, the change survives a restart.
   requests routed to that tier. `false` keeps the tier's request and response
   bodies out of the audit log; `true` logs its requests even when the audit
   setting is off. See [Audit log](#audit-log).
+- **`context_length`** is optional per chat tier: the context window, in
+  tokens, that the backend serves. The router does not enforce it; it
+  advertises it on `GET /api/v1/models` (see [Endpoints](#endpoints)). Set it to
+  what the backend really serves, because LM Studio clients budget their prompts
+  by it. A negative value, or one on a transcription tier, is refused on load.
 - **`listen`** must be `0.0.0.0` if a containerised client, such as Open WebUI in
   Docker, reaches the router via `host.docker.internal`. Bind every backend to
   loopback, so the router is the only LLM port exposed beyond the host.
@@ -165,7 +170,8 @@ reaches the backend:
   bodies. Before this rule, a chat backend could answer an audio request with
   its own error text, or even a `200` carrying an error document.
 - `/v1/models` lists every tier whatever its kind, and `/_tiers` shows each
-  tier's `kind`.
+  tier's `kind`. `/api/v1/models` lists chat tiers only, because LM Studio's
+  model list has no entry type for a speech model.
 
 **Multipart handling.** The body is capped at `max_upload_bytes` (default
 32 MiB) before it is read. Over the cap is a `413`, outcome `too_large`.
@@ -262,6 +268,7 @@ unauthenticated.
 | Endpoint | Purpose |
 |---|---|
 | `GET /v1/models` | The tier names, synthesized. Chat UIs build their model list from this, so it advertises tiers, not backend model names. |
+| `GET /api/v1/models` | The chat tiers in LM Studio's native format (`{"models": [...]}`), for clients written for LM Studio, such as OpenClaw's `lmstudio` provider. Each tier is an `llm` entry whose `key` is the tier name, shown as loaded, with the tier's `context_length` as `max_context_length` and as its loaded instance's `config.context_length`. Such clients ask LM Studio to load a model when no loaded instance covers the context they want, and the router does not serve that load call, so give every chat tier a `context_length`. |
 | `POST /v1/*` | Any request with a `"model"` field is routed and rewritten. JSON for chat tiers. |
 | `POST /v1/audio/transcriptions` | Multipart upload, served by tiers with `"kind": "transcription"`. See [Transcription](#transcription). |
 | `GET /_tiers` | What the router believes right now: each tier's backend address, model and kind. Requires an API key, because it reveals exactly what the tier names hide. Credentials are never echoed. |
