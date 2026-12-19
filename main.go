@@ -19,8 +19,11 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -35,12 +38,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // A Tier is one client-facing name and the backend that serves it.
@@ -105,27 +110,39 @@ type Config struct {
 	Listen string          `json:"listen"`
 	Tiers  map[string]Tier `json:"tiers"`
 
-	// Front-door credentials. Set at least one whenever the router is
-	// reachable from outside the host, e.g. published through a tunnel.
+	// Front-door credentials. A key is required by default: set at least one
+	// of client_api_key, client_api_key_env, client_api_keys, client_key_file
+	// or client_key_verifier. A config with none of them is refused unless it
+	// says allow_unauthenticated.
 	//
-	// It is a list because the fleet legitimately holds several: LM Studio
-	// issues keys as sk-lm-<id>:<secret>, and this stack has a different one
-	// per client. Keeping them distinct is worth it — a machine can be
-	// revoked by deleting its entry here, without reissuing to everyone else.
+	// The static setting is a list because the fleet legitimately holds
+	// several: LM Studio issues keys as sk-lm-<id>:<secret>, and this stack
+	// has a different one per client. Keeping them distinct is worth it — a
+	// machine can be revoked by deleting its entry here, without reissuing to
+	// everyone else.
 	ClientAPIKey    string   `json:"client_api_key,omitempty"`
 	ClientAPIKeyEnv string   `json:"client_api_key_env,omitempty"`
 	ClientAPIKeys   []string `json:"client_api_keys,omitempty"`
 
-	// Optional: let a backend decide whether an unrecognised key is genuine.
-	//
-	// LM Studio keeps its API keys somewhere this router cannot read — not in
-	// ~/.lmstudio, not in its Application Support tree — so a key added in its
-	// GUI can never be picked up by parsing a file. Instead the router asks:
-	// one GET against the verifier with the presented bearer, and a 200 means
-	// the key is real. A key created in the GUI therefore works here straight
-	// away, and because this check runs before any tier is chosen, the key
-	// requirement covers every backend — including Splash, which has no auth
-	// of its own.
+	// A local file of key hashes, never of keys, written by `llm-router keys`.
+	// An absolute path. It is checked after the static keys, and it reloads
+	// with the config. A file holding no keys accepts none.
+	ClientKeyFile string `json:"client_key_file,omitempty"`
+
+	// Accept every request without a key, for a fully trusted environment.
+	// Refused alongside any credential setting, so that a leftover flag can
+	// never silently disable keys.
+	AllowUnauthenticated bool `json:"allow_unauthenticated,omitempty"`
+
+	// Optional: let a backend decide whether a key is genuine when neither the
+	// static keys nor the key file accept it. The router makes one GET against
+	// the verifier with the presented bearer, and a 200 means the key is real.
+	// Useful where another service issues the keys and new ones should work
+	// here without a copy. LM Studio's keys can also be copied instead: it
+	// stores them as unsalted SHA-512 hashes of the secret part, which
+	// `llm-router keys import-lmstudio` carries into the key file. Either way
+	// the check runs before any tier is chosen, so the key requirement covers
+	// every backend — including Splash, which has no auth of its own.
 	Verifier *Verifier `json:"client_key_verifier,omitempty"`
 
 	// Request auditing. This router is the single point every LLM call on the
@@ -135,8 +152,9 @@ type Config struct {
 
 	// Who a credential belongs to, keyed by key ID (the non-secret part of
 	// sk-lm-<id>:<secret>). Purely for making the audit log readable: a line
-	// saying "alice" beats one saying "sk-lm-AbCdEfGh". Keys verified
-	// dynamically by LM Studio appear by ID until labelled here.
+	// saying "alice" beats one saying "sk-lm-AbCdEfGh". An entry here wins
+	// over the key file's label for the same ID; a key with neither appears
+	// by ID alone.
 	ClientLabels map[string]string `json:"client_labels,omitempty"`
 
 	// Refuse a reply whose model is neither the tier nor the tier's backend
@@ -159,6 +177,10 @@ type Config struct {
 	// vision request is legitimately enormous. The default is a little over
 	// OpenAI's own 25 MB limit for transcription uploads.
 	MaxUploadBytes int `json:"max_upload_bytes,omitempty"`
+
+	// What ClientKeyFile held, read by loadConfig, so that one swap of the
+	// live config replaces routing and keys together.
+	keys *keyStore
 }
 
 // An Audit configures the request log. One JSON object per line, one file per
@@ -329,6 +351,8 @@ func record(c *Config, r *http.Request) map[string]any {
 	}
 	if label, ok := c.ClientLabels[id]; ok {
 		rec["label"] = label
+	} else if c.keys != nil && c.keys.labels[id] != "" {
+		rec["label"] = c.keys.labels[id]
 	}
 	return rec
 }
@@ -407,9 +431,10 @@ func askVerifier(v *Verifier, key string) bool {
 	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		// The verifier being unreachable must not lock the fleet out: fall
-		// back to the static key list by answering "not verified" rather
-		// than caching a rejection we cannot stand behind.
+		// The verifier being unreachable must not lock the fleet out: the
+		// static keys and the key file, asked before it, still work. Answer
+		// "not verified" rather than caching a rejection we cannot stand
+		// behind.
 		log.Printf("key verifier %s unreachable: %v", v.BaseURL, err)
 		return false
 	}
@@ -430,9 +455,10 @@ func askVerifier(v *Verifier, key string) bool {
 	return ok
 }
 
-// clientKeys is every credential the front door accepts. Empty means the
-// router is unauthenticated, which is only ever safe when it is bound to
-// loopback.
+// clientKeys is every static credential the config names. Empty means only
+// that the static list accepts nothing: a key file or a verifier still may,
+// and with neither every request is refused. Only allow_unauthenticated opens
+// the router.
 func (c *Config) clientKeys() []string {
 	keys := make([]string, 0, len(c.ClientAPIKeys)+2)
 	if c.ClientAPIKey != "" {
@@ -449,6 +475,200 @@ func (c *Config) clientKeys() []string {
 		}
 	}
 	return keys
+}
+
+// A KeySource says whether a presented bearer is genuine. ok=false means
+// "not mine", not "forbidden": the next source is asked.
+type KeySource interface {
+	Name() string // "static", "key_file", "verifier"
+	Check(bearer string) (ok bool)
+}
+
+// keySources is every way this config can accept a key, in the order they are
+// asked. An empty list accepts nothing.
+func (c *Config) keySources() []KeySource {
+	var sources []KeySource
+	if static := c.clientKeys(); len(static) > 0 {
+		sources = append(sources, staticKeys(static))
+	}
+	if c.keys != nil {
+		sources = append(sources, c.keys)
+	}
+	if c.Verifier != nil {
+		sources = append(sources, c.Verifier)
+	}
+	return sources
+}
+
+// staticKeys are the plaintext keys named in the config.
+type staticKeys []string
+
+func (staticKeys) Name() string { return "static" }
+
+func (s staticKeys) Check(bearer string) bool {
+	ok := false
+	for _, want := range s {
+		// Constant time, and every candidate is checked: this endpoint is
+		// published to the internet, so the comparison should not leak the
+		// key through timing or through which candidate matched.
+		if subtle.ConstantTimeCompare([]byte(bearer), []byte(want)) == 1 {
+			ok = true
+		}
+	}
+	return ok
+}
+
+// Name and Check make a Verifier a KeySource.
+func (v *Verifier) Name() string { return "verifier" }
+
+// Check asks the backend that owns the keys. An empty bearer never justifies a
+// round trip.
+func (v *Verifier) Check(bearer string) bool {
+	return bearer != "" && askVerifier(v, bearer)
+}
+
+// A keyStore is a loaded key file.
+type keyStore struct {
+	// SHA-512 of each key's secret part (the text after the first ':'), by
+	// key ID. This is LM Studio's scheme. An unsalted fast hash is enough only
+	// because the secrets are long and random.
+	digests map[string][sha512.Size]byte
+	labels  map[string]string
+	stamp   string // the file's fileStamp when it was read
+}
+
+func (*keyStore) Name() string { return "key_file" }
+
+func (k *keyStore) Check(bearer string) bool {
+	id, secret, found := strings.Cut(bearer, ":")
+	if !found || id == "" || secret == "" {
+		return false
+	}
+	got := sha512.Sum512([]byte(secret))
+	// An unknown ID is compared too, against the all-zero digest want then
+	// holds, so that it costs the same as a known one.
+	want, known := k.digests[id]
+	match := subtle.ConstantTimeCompare(got[:], want[:]) == 1
+	return match && known
+}
+
+// keyFileVersion is the only key file format there is so far.
+const keyFileVersion = 1
+
+type keyFile struct {
+	Version int        `json:"version"`
+	Keys    []keyEntry `json:"keys"`
+}
+
+type keyEntry struct {
+	ID      string `json:"id"`
+	SHA512  string `json:"sha512"` // base64 of the SHA-512 of the secret part
+	Label   string `json:"label,omitempty"`
+	Created string `json:"created,omitempty"` // RFC 3339
+	Source  string `json:"source,omitempty"`  // lmstudio-import, generated, stdin
+}
+
+// keyIDPattern bars ':', which is where a key's ID ends.
+var keyIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+// decodeDigest reads a stored hash. The error never quotes it.
+func decodeDigest(s string) (d [sha512.Size]byte, err error) {
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil || len(raw) != sha512.Size {
+		return d, fmt.Errorf("sha512 is not base64 of %d bytes", sha512.Size)
+	}
+	copy(d[:], raw)
+	return d, nil
+}
+
+// scrubJSON keeps the contents of a credential file out of a decoding error:
+// the standard messages can quote the input, so none is passed on as it is.
+func scrubJSON(err error) error {
+	var syntax *json.SyntaxError
+	var mistyped *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &syntax):
+		return fmt.Errorf("not valid JSON near byte %d", syntax.Offset)
+	case errors.As(err, &mistyped):
+		return fmt.Errorf("wrong type for field %q", mistyped.Field)
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return errors.New("not valid JSON: it ends early")
+	}
+	// What is left is the unknown-field error, which quotes the name, and a
+	// key pasted into the wrong place can be one.
+	return errors.New("it has an unknown field")
+}
+
+// parseKeyFile is the one reading of a key file: the server loads with it, and
+// the CLI checks with it what it is about to write. Errors never quote a hash,
+// nor an ID that fails the rule, which may be a pasted key.
+func parseKeyFile(raw []byte) (*keyFile, *keyStore, error) {
+	var f keyFile
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&f); err == io.EOF {
+		return nil, nil, errors.New("the file is empty")
+	} else if err != nil {
+		return nil, nil, scrubJSON(err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, nil, errors.New("unexpected data after the JSON document")
+	}
+	if f.Version != keyFileVersion {
+		return nil, nil, fmt.Errorf("unsupported version %d (want %d)", f.Version, keyFileVersion)
+	}
+	store := &keyStore{digests: map[string][sha512.Size]byte{}, labels: map[string]string{}}
+	for i, e := range f.Keys {
+		if !keyIDPattern.MatchString(e.ID) {
+			return nil, nil, fmt.Errorf("key %d: id must match %s", i+1, keyIDPattern)
+		}
+		if _, dup := store.digests[e.ID]; dup {
+			return nil, nil, fmt.Errorf("key %d: duplicate id %q", i+1, e.ID)
+		}
+		digest, err := decodeDigest(e.SHA512)
+		if err != nil {
+			return nil, nil, fmt.Errorf("key %q: %w", e.ID, err)
+		}
+		if e.Created != "" {
+			if _, err := time.Parse(time.RFC3339, e.Created); err != nil {
+				return nil, nil, fmt.Errorf("key %q: created is not an RFC 3339 time", e.ID)
+			}
+		}
+		store.digests[e.ID] = digest
+		if e.Label != "" {
+			store.labels[e.ID] = e.Label
+		}
+	}
+	return &f, store, nil
+}
+
+// loadKeyStore reads the key file the config names. One that others can read
+// is reported and still used: refusing it at startup would crash-loop every
+// tier under KeepAlive.
+func loadKeyStore(path string) (*keyStore, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// Stat before reading, so that a later write can only look newer.
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	_, store, err := parseKeyFile(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	store.stamp = stampOf(fi)
+	if mode := fi.Mode().Perm(); mode&0o077 != 0 {
+		log.Printf("WARNING: key file %s is group or world accessible (mode %04o); chmod 600 it", path, mode)
+	}
+	return store, nil
 }
 
 func (c *Config) verifyModel() bool {
@@ -525,35 +745,129 @@ func loadConfig(path string) (*Config, error) {
 	if c.MaxUploadBytes < 0 {
 		return nil, fmt.Errorf("max_upload_bytes must not be negative")
 	}
+	if err := c.loadCredentials(); err != nil {
+		return nil, err
+	}
 	return &c, nil
 }
 
-// watch reloads the config when the file changes. A bad edit is logged and
-// ignored: a typo must not take down working routing.
-func watch(path string, every time.Duration) {
-	stamp := func() string {
-		fi, err := os.Stat(path)
-		if err != nil {
-			return "missing"
-		}
-		return fmt.Sprintf("%d-%d", fi.ModTime().UnixNano(), fi.Size())
+// loadCredentials checks the front-door settings and reads the key file. A
+// config that names no way to check a key is refused rather than served open:
+// only allow_unauthenticated runs without keys.
+func (c *Config) loadCredentials() error {
+	// Go does not expand "~", and a silent "file not found" would be worse.
+	if c.ClientKeyFile != "" && !filepath.IsAbs(c.ClientKeyFile) {
+		return fmt.Errorf("client_key_file must be an absolute path (\"~\" is not expanded), not %q", c.ClientKeyFile)
 	}
-	last := stamp()
+	if c.AllowUnauthenticated {
+		var set []string
+		for _, s := range []struct {
+			name    string
+			present bool
+		}{
+			{"client_api_key", c.ClientAPIKey != ""},
+			{"client_api_key_env", c.ClientAPIKeyEnv != ""},
+			{"client_api_keys", c.ClientAPIKeys != nil},
+			{"client_key_file", c.ClientKeyFile != ""},
+			{"client_key_verifier", c.Verifier != nil},
+		} {
+			if s.present {
+				set = append(set, s.name)
+			}
+		}
+		if len(set) > 0 {
+			return fmt.Errorf("allow_unauthenticated cannot be combined with %s: remove one or the other",
+				strings.Join(set, ", "))
+		}
+		log.Printf("WARNING: allow_unauthenticated is set, no API key is required")
+		return nil
+	}
+	if len(c.clientKeys()) == 0 && c.ClientAPIKeyEnv == "" && c.ClientKeyFile == "" && c.Verifier == nil {
+		return errors.New("no client key is configured: add client_key_file, client_api_keys, " +
+			"client_api_key, client_api_key_env or client_key_verifier, " +
+			"or set allow_unauthenticated to true to run without keys")
+	}
+	if c.ClientKeyFile != "" {
+		keys, err := loadKeyStore(c.ClientKeyFile)
+		if err != nil {
+			return fmt.Errorf("client_key_file: %w", err)
+		}
+		c.keys = keys
+	}
+	if len(c.keySources()) == 0 {
+		// Only an unset client_api_key_env gets here. It loads, and it fails
+		// closed, so say why everything is about to be refused.
+		log.Printf("WARNING: client_api_key_env names an unset or empty variable and nothing else " +
+			"checks keys: every request will be refused")
+	}
+	return nil
+}
+
+// watch reloads the config when it, or the key file it names, changes. A bad
+// edit is logged and ignored: a typo must not take down working routing.
+func watch(path string, every time.Duration) {
+	w := newWatcher(path)
 	for {
 		time.Sleep(every)
-		now := stamp()
-		if now == last {
-			continue
-		}
-		last = now
-		c, err := loadConfig(path)
-		if err != nil {
-			log.Printf("reload REFUSED, keeping previous routing: %v", err)
-			continue
-		}
-		current.Store(c)
-		log.Printf("reloaded: %s", describe(c))
+		w.poll()
 	}
+}
+
+// fileStamp changes whenever a file is rewritten.
+func fileStamp(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "missing"
+	}
+	return stampOf(fi)
+}
+
+func stampOf(fi os.FileInfo) string {
+	return fmt.Sprintf("%d-%d", fi.ModTime().UnixNano(), fi.Size())
+}
+
+// A watcher remembers the config file and the key file as last looked at. It
+// knows the key file only from the last config that loaded.
+type watcher struct {
+	path, keyPath   string // keyPath is "" when no key file is in use
+	stamp, keyStamp string
+}
+
+func newWatcher(path string) *watcher {
+	w := &watcher{path: path, stamp: fileStamp(path)}
+	if c := current.Load(); c != nil {
+		w.follow(c)
+	}
+	return w
+}
+
+// follow takes up the key file c names. The stamp is the one taken as c's keys
+// were read, so a write that landed since is still noticed.
+func (w *watcher) follow(c *Config) {
+	w.keyPath, w.keyStamp = c.ClientKeyFile, ""
+	if c.keys != nil {
+		w.keyStamp = c.keys.stamp
+	}
+}
+
+// poll reloads if either file has changed.
+func (w *watcher) poll() {
+	stamp, keyStamp := fileStamp(w.path), ""
+	if w.keyPath != "" {
+		keyStamp = fileStamp(w.keyPath)
+	}
+	if stamp == w.stamp && keyStamp == w.keyStamp {
+		return
+	}
+	w.stamp, w.keyStamp = stamp, keyStamp
+	c, err := loadConfig(w.path)
+	if err != nil {
+		log.Printf("reload REFUSED, keeping previous routing: %v", err)
+		return
+	}
+	current.Store(c)
+	w.follow(c)
+	log.Printf("reloaded: %s", describe(c))
 }
 
 func describe(c *Config) string {
@@ -577,7 +891,11 @@ func describe(c *Config) string {
 		}
 		parts = append(parts, line)
 	}
-	return strings.Join(parts, ", ")
+	out := strings.Join(parts, ", ")
+	if c.keys != nil {
+		out += fmt.Sprintf("; keys: %d in key file", len(c.keys.digests))
+	}
+	return out
 }
 
 func writeErr(w http.ResponseWriter, status int, format string, args ...any) {
@@ -796,31 +1114,40 @@ var hopByHop = map[string]bool{
 	"Transfer-Encoding": true, "Upgrade": true,
 }
 
-func authorized(c *Config, r *http.Request) bool {
-	allowed := c.clientKeys()
-	if len(allowed) == 0 && c.Verifier == nil {
-		return true
+// authOpen is the audit record's "auth" when no key is required.
+const authOpen = "open"
+
+// authorized reports whether r may be served, and what let it in: "open", or
+// the name of the KeySource that accepted its bearer. No sources and no
+// allow_unauthenticated accepts nothing: an empty list never means open.
+func authorized(c *Config, r *http.Request) (string, bool) {
+	if c.AllowUnauthenticated {
+		return authOpen, true
 	}
 	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	ok := false
-	for _, want := range allowed {
-		// Constant time, and every candidate is checked: this endpoint is
-		// published to the internet, so the comparison should not leak the
-		// key through timing or through which candidate matched.
-		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {
-			ok = true
+	for _, source := range c.keySources() {
+		if source.Check(got) {
+			return source.Name(), true
 		}
 	}
-	if ok {
-		return true
+	return "", false
+}
+
+// admit is the front door of every route that needs a key. It answers and
+// audits a refusal itself, so that the caller only has to return.
+func admit(w http.ResponseWriter, r *http.Request, c *Config, rec map[string]any, start time.Time) bool {
+	source, ok := authorized(c, r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "invalid or missing API key")
+		// A rejected key is the most interesting line in the file: it
+		// records who tried, from where, with which key ID.
+		finish(rec, start, http.StatusUnauthorized, "denied")
+		return false
 	}
-	// Not one we were told about. Ask the backend that actually owns the
-	// keys, so a key added in LM Studio's GUI works without editing anything
-	// here. An empty bearer never justifies a round trip.
-	if c.Verifier != nil && got != "" {
-		return askVerifier(c.Verifier, got)
+	if rec != nil {
+		rec["auth"] = source
 	}
-	return false
+	return true
 }
 
 // target maps an incoming path onto the backend. base_url carries the version
@@ -1026,6 +1353,11 @@ func newHTTPClient(c *Config) *http.Client {
 }
 
 func main() {
+	// Before flag.Parse: "keys" is a command with flags of its own, and it
+	// starts no server.
+	if len(os.Args) > 1 && os.Args[1] == "keys" {
+		os.Exit(runKeys(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	configPath := flag.String("config", "", "path to the routing config (required)")
 	flag.Parse()
 	if *configPath == "" {
@@ -1033,6 +1365,9 @@ func main() {
 	}
 	c, err := loadConfig(*configPath)
 	if err != nil {
+		// A missing or invalid key file is fatal here too, as a bad config is.
+		// That is safe only because `llm-router keys` is the key file's one
+		// writer and it validates before renaming a new file into place.
 		log.Fatalf("config: %v", err)
 	}
 	current.Store(c)
@@ -1084,9 +1419,7 @@ func newMux() *http.ServeMux {
 		start := time.Now()
 		cfg := current.Load()
 		rec := record(cfg, r)
-		if !authorized(cfg, r) {
-			writeErr(w, http.StatusUnauthorized, "invalid or missing API key")
-			finish(rec, start, http.StatusUnauthorized, "denied")
+		if !admit(w, r, cfg, rec, start) {
 			return
 		}
 		defer finish(rec, start, http.StatusOK, "ok")
@@ -1110,9 +1443,7 @@ func newMux() *http.ServeMux {
 		start := time.Now()
 		cfg := current.Load()
 		rec := record(cfg, r)
-		if !authorized(cfg, r) {
-			writeErr(w, http.StatusUnauthorized, "invalid or missing API key")
-			finish(rec, start, http.StatusUnauthorized, "denied")
+		if !admit(w, r, cfg, rec, start) {
 			return
 		}
 		defer finish(rec, start, http.StatusOK, "ok")
@@ -1144,9 +1475,7 @@ func newMux() *http.ServeMux {
 		start := time.Now()
 		cfg := current.Load()
 		rec := record(cfg, r)
-		if !authorized(cfg, r) {
-			writeErr(w, http.StatusUnauthorized, "invalid or missing API key")
-			finish(rec, start, http.StatusUnauthorized, "denied")
+		if !admit(w, r, cfg, rec, start) {
 			return
 		}
 		defer finish(rec, start, http.StatusOK, "ok")
@@ -1178,11 +1507,7 @@ func newMux() *http.ServeMux {
 		start := time.Now()
 		cfg := current.Load()
 		rec := record(cfg, r)
-		if !authorized(cfg, r) {
-			writeErr(w, http.StatusUnauthorized, "invalid or missing API key")
-			// A rejected key is the most interesting line in the file: it
-			// records who tried, from where, with which key ID.
-			finish(rec, start, http.StatusUnauthorized, "denied")
+		if !admit(w, r, cfg, rec, start) {
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -1658,4 +1983,529 @@ func normalizeLanguage(raw []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return bytes.TrimRight(buf.Bytes(), "\n"), true
+}
+
+// --- llm-router keys -------------------------------------------------------
+//
+// The key file's only writer. It takes no lock: a person or an agent runs one
+// command at a time. The running router picks a change up through watch().
+//
+// Nothing here prints a hash, and nothing typed or read in is quoted back in
+// an error, since any of it may be a pasted key. The one secret printed is the
+// key that `add` generates.
+
+const keysUsage = `usage: llm-router keys <command> --file <absolute path of keys.json>
+  import-lmstudio --from <permissions-store.json> [--dry-run] [--replace]
+  add --label <label> [--prefix sk-lr]
+  add --label <label> --stdin [--replace]
+  list
+  revoke <id>
+  check --stdin
+`
+
+// A usageError is a command line that could not be understood.
+type usageError string
+
+func (e usageError) Error() string { return string(e) }
+
+// errNoMatch is `check` having answered "no".
+var errNoMatch = errors.New("no match")
+
+// runKeys is `llm-router keys`; args are what followed "keys". It returns the
+// exit code: 0 done, 1 failed or "no", 2 a bad command line.
+func runKeys(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	commands := map[string]func([]string, io.Reader, io.Writer, io.Writer) error{
+		"import-lmstudio": keysImportLMStudio,
+		"add":             keysAdd,
+		"list":            keysList,
+		"revoke":          keysRevoke,
+		"check":           keysCheck,
+	}
+	var run func([]string, io.Reader, io.Writer, io.Writer) error
+	if len(args) > 0 {
+		run = commands[args[0]]
+	}
+	if run == nil {
+		fmt.Fprint(stderr, keysUsage)
+		return 2
+	}
+	err := run(args[1:], stdin, stdout, stderr)
+	var usage usageError
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errNoMatch):
+		return 1
+	case errors.As(err, &usage):
+		fmt.Fprintf(stderr, "llm-router keys: %v\n%s", err, keysUsage)
+		return 2
+	}
+	fmt.Fprintf(stderr, "llm-router keys: %v\n", err)
+	return 1
+}
+
+// keysFlags starts a subcommand's flag set with the --file they all take.
+func keysFlags(name string) (*flag.FlagSet, *string) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	// The flag package quotes the value it could not parse, so its messages
+	// are thrown away.
+	fs.SetOutput(io.Discard)
+	return fs, fs.String("file", "", "")
+}
+
+// parseKeysFlags parses args, wanting exactly positional arguments left over.
+func parseKeysFlags(fs *flag.FlagSet, file *string, args []string, positional int) error {
+	if err := fs.Parse(args); err != nil {
+		return usageError("could not parse the flags")
+	}
+	if fs.NArg() != positional {
+		return usageError("wrong number of arguments")
+	}
+	if !filepath.IsAbs(*file) {
+		return usageError("--file is required and must be an absolute path")
+	}
+	return nil
+}
+
+// readKeyFile reads a key file through the server's own parser.
+func readKeyFile(path string) (*keyFile, *keyStore, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	f, store, err := parseKeyFile(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return f, store, nil
+}
+
+// editableKeyFile is readKeyFile for the commands that add keys: a missing
+// file is an empty one. An invalid file is an error, never overwritten.
+func editableKeyFile(path string) (*keyFile, error) {
+	f, _, err := readKeyFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &keyFile{Version: keyFileVersion}, nil
+	}
+	return f, err
+}
+
+// index is where id sits in the file, or -1.
+func (f *keyFile) index(id string) int {
+	for i, e := range f.Keys {
+		if e.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// writeKeyFile replaces path atomically, so that the server reads the old file
+// or the new one and never part of one. Keys are sorted by ID, so that diffs
+// stay readable.
+func writeKeyFile(path string, f *keyFile, stderr io.Writer) error {
+	// Renaming over a link would replace the link and leave its target, which
+	// the router may be reading, as it was: a revoke that revoked nothing.
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symbolic link: nothing written, point --file at the file itself", path)
+	}
+	sort.Slice(f.Keys, func(i, j int) bool { return f.Keys[i].ID < f.Keys[j].ID })
+	if f.Keys == nil {
+		f.Keys = []keyEntry{}
+	}
+	raw, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	// What the server could not load is never written: at startup it is fatal.
+	if _, _, err := parseKeyFile(raw); err != nil {
+		return fmt.Errorf("not writing an invalid key file: %w", err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp := fmt.Sprintf("%s.tmp-%d", path, os.Getpid())
+	err = writeSynced(tmp, raw)
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	// The change is in place by now, so failing to sync the directory is worth
+	// saying but is not a failed command.
+	d, err := os.Open(dir)
+	if err == nil {
+		err = d.Sync()
+		d.Close()
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: written, but could not sync %s: %v\n", dir, err)
+	}
+	return nil
+}
+
+// writeSynced writes data to a mode 0600 file and flushes it to disk.
+func writeSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	// Set the mode outright: the umask, or a file left behind, may differ.
+	err = f.Chmod(0o600)
+	if err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
+}
+
+// An lmStudioToken is what an import uses of one token in LM Studio's
+// permissions-store.json.
+type lmStudioToken struct {
+	ClientIdentifier string   `json:"clientIdentifier"`
+	SHA512           string   `json:"clientPasskeySHA512Base64"`
+	Label            string   `json:"label"`
+	CreatedAt        *float64 `json:"createdAt"` // ms since the epoch
+}
+
+var lmStudioIdentifier = regexp.MustCompile(`^[A-Za-z0-9]{1,64}$`)
+
+func readLMStudioStore(path string) ([]lmStudioToken, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var store struct {
+		JSON struct {
+			Tokens []lmStudioToken `json:"tokens"`
+		} `json:"json"`
+	}
+	if err := json.Unmarshal(raw, &store); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, scrubJSON(err))
+	}
+	if store.JSON.Tokens == nil {
+		return nil, fmt.Errorf("%s: no json.tokens, so not LM Studio's permissions store", path)
+	}
+	return store.JSON.Tokens, nil
+}
+
+func keysImportLMStudio(args []string, _ io.Reader, stdout, stderr io.Writer) error {
+	fs, file := keysFlags("import-lmstudio")
+	from := fs.String("from", "", "")
+	dryRun := fs.Bool("dry-run", false, "")
+	replace := fs.Bool("replace", false, "")
+	if err := parseKeysFlags(fs, file, args, 0); err != nil {
+		return err
+	}
+	if *from == "" {
+		return usageError("--from is required")
+	}
+	tokens, err := readLMStudioStore(*from)
+	if err != nil {
+		return err
+	}
+	f, err := editableKeyFile(*file)
+	if err != nil {
+		return err
+	}
+
+	added, replaced := "added", "replaced"
+	if *dryRun {
+		added, replaced = "would add", "would replace"
+	}
+	const unchanged = "unchanged"
+	// Every token is judged before anything is written: one refusal leaves the
+	// key file as it was.
+	var lines, refused []string
+	count := map[string]int{}
+	listed := map[string]bool{}
+	for i, t := range tokens {
+		id := "sk-lm-" + t.ClientIdentifier
+		if !lmStudioIdentifier.MatchString(t.ClientIdentifier) || !keyIDPattern.MatchString(id) {
+			refused = append(refused, fmt.Sprintf(
+				"token %d: clientIdentifier must be letters and digits, short enough for a key id", i+1))
+			continue
+		}
+		if listed[id] {
+			refused = append(refused, id+": listed twice in the store")
+			continue
+		}
+		listed[id] = true
+		digest, err := decodeDigest(t.SHA512)
+		if err != nil {
+			refused = append(refused, fmt.Sprintf("%s: %v", id, err))
+			continue
+		}
+		entry := keyEntry{ID: id, SHA512: t.SHA512, Label: t.Label, Source: "lmstudio-import"}
+		if t.CreatedAt != nil {
+			entry.Created = time.UnixMilli(int64(*t.CreatedAt)).UTC().Format(time.RFC3339)
+		}
+		status := added
+		if j := f.index(id); j < 0 {
+			f.Keys = append(f.Keys, entry)
+		} else if have, _ := decodeDigest(f.Keys[j].SHA512); have == digest {
+			status = unchanged
+		} else if *replace {
+			status = replaced
+			f.Keys[j] = entry
+		} else {
+			refused = append(refused, id+": already in the key file with a different hash (--replace overwrites it)")
+			continue
+		}
+		count[status]++
+		lines = append(lines, fmt.Sprintf("%s  %s  %s", status, id, oneLine(t.Label)))
+	}
+	if len(refused) > 0 {
+		return fmt.Errorf("nothing written:\n  %s", strings.Join(refused, "\n  "))
+	}
+	if !*dryRun && count[added]+count[replaced] > 0 {
+		if err := writeKeyFile(*file, f, stderr); err != nil {
+			return err
+		}
+	}
+	for _, line := range lines {
+		fmt.Fprintln(stdout, line)
+	}
+	if *dryRun {
+		fmt.Fprintf(stdout, "dry run, nothing written: %d would be added, %d unchanged, %d would be replaced\n",
+			count[added], count[unchanged], count[replaced])
+	} else {
+		fmt.Fprintf(stdout, "%d added, %d unchanged, %d replaced\n",
+			count[added], count[unchanged], count[replaced])
+	}
+	return nil
+}
+
+// maxKeyBytes is far more than any key: it stops a mistaken redirect.
+const maxKeyBytes = 4096
+
+// readStdinKey reads one key, without its surrounding whitespace.
+func readStdinKey(stdin io.Reader) (string, error) {
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxKeyBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("reading stdin: %w", err)
+	}
+	if len(raw) > maxKeyBytes {
+		return "", errors.New("stdin holds far more than one key")
+	}
+	key := strings.TrimSpace(string(raw))
+	if key == "" {
+		return "", errors.New("no key on stdin")
+	}
+	return key, nil
+}
+
+const alphanumerics = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+// randomAlnum returns n characters drawn evenly from alphanumerics. A random
+// byte past the last whole multiple of 62 is drawn again rather than folded
+// in, which would favour the first few characters.
+func randomAlnum(n int) (string, error) {
+	const limit = 256 - 256%len(alphanumerics)
+	out := make([]byte, 0, n)
+	var b [1]byte
+	for len(out) < n {
+		if _, err := rand.Read(b[:]); err != nil {
+			return "", err
+		}
+		if int(b[0]) < limit {
+			out = append(out, alphanumerics[int(b[0])%len(alphanumerics)])
+		}
+	}
+	return string(out), nil
+}
+
+// newKeyEntry is a key file entry for a key being added now.
+func newKeyEntry(id, secret, label, source string) keyEntry {
+	digest := sha512.Sum512([]byte(secret))
+	return keyEntry{
+		ID:      id,
+		SHA512:  base64.StdEncoding.EncodeToString(digest[:]),
+		Label:   label,
+		Created: time.Now().UTC().Format(time.RFC3339),
+		Source:  source,
+	}
+}
+
+func keysAdd(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fs, file := keysFlags("add")
+	label := fs.String("label", "", "")
+	prefix := fs.String("prefix", "sk-lr", "")
+	existing := fs.Bool("stdin", false, "")
+	replace := fs.Bool("replace", false, "")
+	if err := parseKeysFlags(fs, file, args, 0); err != nil {
+		return err
+	}
+	prefixGiven := false
+	fs.Visit(func(fl *flag.Flag) { prefixGiven = prefixGiven || fl.Name == "prefix" })
+	switch {
+	case *label == "":
+		return usageError("--label is required")
+	case strings.HasPrefix(*label, "-"):
+		// "--label --stdin" would otherwise make a new key, labelled
+		// "--stdin", and never read the one on stdin.
+		return usageError("--label cannot start with \"-\": was the label left out?")
+	case *existing && prefixGiven:
+		return usageError("--prefix does not apply to an existing key")
+	case !*existing && *replace:
+		return usageError("--replace applies only with --stdin")
+	}
+	f, err := editableKeyFile(*file)
+	if err != nil {
+		return err
+	}
+	if *existing {
+		return addExistingKey(*file, f, *label, *replace, stdin, stdout, stderr)
+	}
+
+	// The rule that bars ':' from an ID bars it from the prefix too.
+	if !keyIDPattern.MatchString(*prefix) || !keyIDPattern.MatchString(*prefix+"-12345678") {
+		return errors.New("--prefix must be letters, digits, '_' or '-', start with a letter or digit, and be at most 55 long")
+	}
+	var id string
+	for id == "" || f.index(id) >= 0 {
+		suffix, err := randomAlnum(8)
+		if err != nil {
+			return err
+		}
+		id = *prefix + "-" + suffix
+	}
+	secret, err := randomAlnum(32)
+	if err != nil {
+		return err
+	}
+	f.Keys = append(f.Keys, newKeyEntry(id, secret, *label, "generated"))
+	// Stored first: a key that was shown but never saved would not work.
+	if err := writeKeyFile(*file, f, stderr); err != nil {
+		return err
+	}
+	fmt.Fprintf(stderr, "added %s; the key follows on stdout and cannot be shown again\n", id)
+	if _, err := fmt.Fprintln(stdout, id+":"+secret); err != nil {
+		return fmt.Errorf("could not print the key, so revoke %s: %w", id, err)
+	}
+	return nil
+}
+
+// addExistingKey is `add --stdin`: it stores the hash of a key already in use.
+func addExistingKey(path string, f *keyFile, label string, replace bool, stdin io.Reader, stdout, stderr io.Writer) error {
+	key, err := readStdinKey(stdin)
+	if err != nil {
+		return err
+	}
+	id, secret, found := strings.Cut(key, ":")
+	spaced := strings.IndexFunc(key, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0
+	if !found || secret == "" || spaced || !keyIDPattern.MatchString(id) {
+		return fmt.Errorf("stdin must hold one key shaped <id>:<secret>, where the id matches %s", keyIDPattern)
+	}
+	entry := newKeyEntry(id, secret, label, "stdin")
+	status := "added"
+	if i := f.index(id); i < 0 {
+		f.Keys = append(f.Keys, entry)
+	} else if f.Keys[i].SHA512 == entry.SHA512 {
+		status = "unchanged"
+	} else if replace {
+		status = "replaced"
+		f.Keys[i] = entry
+	} else {
+		return fmt.Errorf("%s is already in the key file with a different secret (--replace overwrites it)", id)
+	}
+	if status != "unchanged" {
+		if err := writeKeyFile(path, f, stderr); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintln(stderr, status)
+	fmt.Fprintln(stdout, id)
+	return nil
+}
+
+// oneLine keeps a stored string from breaking, or restyling, a line of output.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// column is a value in `list`, "-" when there is none.
+func column(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return oneLine(s)
+}
+
+func keysList(args []string, _ io.Reader, stdout, _ io.Writer) error {
+	fs, file := keysFlags("list")
+	if err := parseKeysFlags(fs, file, args, 0); err != nil {
+		return err
+	}
+	f, _, err := readKeyFile(*file)
+	if err != nil {
+		return err
+	}
+	sort.Slice(f.Keys, func(i, j int) bool { return f.Keys[i].ID < f.Keys[j].ID })
+	for _, e := range f.Keys {
+		fmt.Fprintf(stdout, "%s  %s  %s  %s\n", e.ID, column(e.Created), column(e.Source), column(e.Label))
+	}
+	return nil
+}
+
+func keysRevoke(args []string, _ io.Reader, stdout, stderr io.Writer) error {
+	fs, file := keysFlags("revoke")
+	if err := parseKeysFlags(fs, file, args, 1); err != nil {
+		return err
+	}
+	id := fs.Arg(0)
+	if !keyIDPattern.MatchString(id) {
+		return errors.New("that is not a key id: give the part before ':', never the whole key")
+	}
+	f, _, err := readKeyFile(*file)
+	if err != nil {
+		return err
+	}
+	i := f.index(id)
+	if i < 0 {
+		return errors.New("no key has that id (see `keys list`)")
+	}
+	f.Keys = append(f.Keys[:i], f.Keys[i+1:]...)
+	if err := writeKeyFile(*file, f, stderr); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "revoked %s\n", id)
+	return nil
+}
+
+func keysCheck(args []string, stdin io.Reader, stdout, _ io.Writer) error {
+	fs, file := keysFlags("check")
+	fromStdin := fs.Bool("stdin", false, "")
+	if err := parseKeysFlags(fs, file, args, 0); err != nil {
+		return err
+	}
+	if !*fromStdin {
+		return usageError("--stdin is required: a key is never taken from the command line")
+	}
+	_, store, err := readKeyFile(*file)
+	if err != nil {
+		return err
+	}
+	key, err := readStdinKey(stdin)
+	if err != nil {
+		return err
+	}
+	if !store.Check(key) {
+		fmt.Fprintln(stdout, "no")
+		return errNoMatch
+	}
+	id, _, _ := strings.Cut(key, ":")
+	fmt.Fprintf(stdout, "ok %s\n", id)
+	return nil
 }

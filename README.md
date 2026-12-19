@@ -15,8 +15,9 @@ to change.
   the tier name. Streaming is preserved.
 - **Substitution guard.** A reply from a model other than the one the tier is
   configured for is refused, not silently passed on.
-- **One front door for every backend.** Constant-time API keys, plus optional
-  delegation of key checks to a backend such as LM Studio.
+- **One front door for every backend.** API keys are compared in constant time
+  against a local file of hashes or a static list, with optional delegation to a
+  backend such as LM Studio. A key is required unless you turn it off.
 - **Audit log.** JSON Lines, rolling retention, key IDs only. Secrets are never
   written.
 - **Fails fast and streams unbuffered.** Long generations are not mistaken for
@@ -41,22 +42,28 @@ host.
 
 ```sh
 go build -o llm-router .
+./llm-router keys add --file ~/.config/llm-router/keys.json --label "my laptop"
 ./llm-router --config ~/.config/llm-router/tiers.json
 ```
+
+A key is required by default. The second command creates the key file and prints
+a new key once. In your copy of `tiers.example.json`, set `client_key_file` to
+that file's absolute path.
 
 ## Config
 
 See [`tiers.example.json`](tiers.example.json). Keep the real file at mode
-`600`, because it may contain keys. The file is the router's only state:
-editing it re-points a tier on the next request, and because nothing else is
-stored, the change survives a restart.
+`600`, because it may contain keys. It and the optional
+[key file](#key-file) are the router's only state: editing the config re-points
+a tier on the next request, and because nothing else is stored, the change
+survives a restart.
 
 ```json
 {
   "listen": "0.0.0.0:12345",
   "dial_timeout_ms": 2000,
   "response_header_timeout_ms": 3600000,
-  "client_api_keys": ["sk-lm-AbCdEfGh:..."],
+  "client_key_file": "/Users/YOU/.config/llm-router/keys.json",
   "tiers": {
     "amazing": { "base_url": "http://127.0.0.1:8201/v1", "model": "some-org/Big-Model-122B", "context_length": 524288 },
     "great":   { "base_url": "http://127.0.0.1:12346/v1", "model": "great", "api_key_env": "LMSTUDIO_API_KEY", "context_length": 131072 },
@@ -67,6 +74,10 @@ stored, the change survives a restart.
 }
 ```
 
+- **`client_key_file`, `client_api_keys`, `client_key_verifier` and
+  `allow_unauthenticated`** decide who may use the router. A config with none of
+  them (or of `client_api_key` / `client_api_key_env`) is refused. See
+  [Front-door authentication](#front-door-authentication).
 - **`base_url`** includes the version prefix. A request to `/v1/chat/completions`
   on the router becomes `<base_url>/chat/completions` at the backend.
 - **`model`** is what the **backend** calls the model. This rewrite is what
@@ -230,12 +241,175 @@ ignore them. The router does not translate replies between schemas.
 
 ## Front-door authentication
 
-There are two independent mechanisms. Both are checked **before** a tier is
-chosen, so the key requirement applies equally to every backend, including
-ones with no auth of their own.
+A key is required unless you say otherwise (see [Open mode](#open-mode)). Keys
+are checked **before** a tier is chosen, so the requirement applies equally to
+every backend, including ones with no auth of their own.
+
+There are three places a key can be accepted from. They are asked in this order,
+and the first to accept it wins:
+
+1. **Static list** (`client_api_keys`): plaintext keys in the config, compared
+   in constant time. `client_api_key` and `client_api_key_env` are single-key
+   alternatives.
+2. **Key file** (`client_key_file`), recommended: a local file that holds only
+   hashes. See [Key file](#key-file).
+3. **Verifier** (`client_key_verifier`), optional: a backend that owns keys
+   decides. See [Verifier](#verifier).
+
+Give each client its own key, so one machine can be revoked without reissuing
+keys to everyone.
+
+### Key file
 
 ```json
-"client_api_keys": ["sk-lm-...", "sk-lm-..."],
+"client_key_file": "/Users/YOU/.config/llm-router/keys.json"
+```
+
+The path must be absolute (`~` is not expanded). The router only reads the
+file; the [`keys` commands](#managing-keys) write it.
+
+```json
+{
+  "version": 1,
+  "keys": [
+    {
+      "id": "sk-lm-AbCdEfGh",
+      "sha512": "<base64 SHA-512 of the secret, 88 characters>",
+      "label": "alice (laptop agent)",
+      "created": "2026-01-31T12:00:00Z",
+      "source": "generated"
+    }
+  ]
+}
+```
+
+- A client sends `<id>:<secret>` as its bearer token. The router splits it at
+  the first `:`, looks up the ID and compares the secret's digest in constant
+  time.
+- **`id`** is required and unique: 1–64 characters from `A-Z a-z 0-9 _ -`,
+  starting with a letter or digit. A key with no `:`, or with an ID that breaks
+  this rule, has to stay in `client_api_keys`.
+- **`sha512`** is required: standard, padded base64 of the unsalted SHA-512 of
+  the **secret only**, the part after the first `:`. An unsalted fast hash is
+  enough for long random secrets, but not for a password someone made up. Treat
+  the file as sensitive all the same.
+- **`label`**, **`created`** (RFC 3339) and **`source`** are optional. `label`
+  names the key in the audit log, unless `client_labels` has an entry for the
+  ID.
+- Unknown fields and unknown versions are refused.
+
+How the router treats the file:
+
+- **A key file always means a key is required.** A file with no keys, say after
+  revoking them all, means nothing is accepted from it. It never opens the
+  router.
+- **It hot-reloads,** like the config. If it is missing or invalid on a reload,
+  the router logs `reload REFUSED` and keeps the previous config and keys. If
+  the refused edit was the one that first added `client_key_file`, fixing only
+  the key file is not noticed: `touch` the config to retry.
+- **At startup** a missing or invalid key file is fatal, so create it with
+  `keys add` or `keys import-lmstudio` before you name it in the config.
+- A group- or world-accessible key file is loaded, with a warning in the log.
+
+### Managing keys
+
+Each subcommand takes `--file`, the absolute path of the key file. They work on
+the file alone and never talk to a running router.
+
+```sh
+K=$HOME/.config/llm-router/keys.json
+
+# Generate a key, sk-lr-<8>:<32>. It is printed once, alone on stdout.
+llm-router keys add --file "$K" --label "laptop"
+llm-router keys add --file "$K" --label "ci" --prefix sk-ci
+
+# Store an existing <id>:<secret> key, read from stdin.
+llm-router keys add --file "$K" --label "ci" --stdin < client.key
+llm-router keys add --file "$K" --label "ci" --stdin --replace < client.key
+
+# Import LM Studio's keys. --dry-run only reports what would change.
+llm-router keys import-lmstudio --file "$K" --dry-run \
+  --from "$HOME/.lmstudio/.internal/permissions-store.json"
+
+llm-router keys list --file "$K"                   # id, created, source, label
+llm-router keys revoke --file "$K" sk-lm-AbCdEfGh  # error if there is no such ID
+llm-router keys check --file "$K" --stdin < client.key  # "ok <id>" or "no"
+```
+
+- No command prints a hash, and only the generating form of `add` prints a key.
+  The router keeps no copy, so a lost key has to be replaced.
+- `add --stdin` stores an unsalted, fast hash, so give it only long, random
+  secrets.
+- When an ID already has the same hash, `add --stdin` and `import-lmstudio`
+  report it as unchanged and leave the entry, label included, as it is. When its
+  hash differs they fail, unless `--replace` is given. A failed import writes
+  nothing.
+- `add`, `import-lmstudio` and `revoke` replace the file atomically at mode
+  `0600`, creating its directory if needed, and refuse a `--file` that is a
+  symbolic link. A running router picks the change up within about 2 seconds.
+  Run one command at a time: there is no locking.
+- Run them as the user the router runs as. A `sudo` run leaves a `0600` file
+  that the router cannot read, which is fatal at its next start.
+- `check` exits 0 for `ok` and 1 for `no`. It asks only the key file.
+- **`revoke` has no effect on a key that the static list or the verifier still
+  accepts.** Remove or revoke it there too.
+- **After `revoke`, look for `reloaded:` in the router's log.** If the config or
+  the key file is invalid, or the key file has been deleted, the reload is
+  refused and the old keys, the revoked one included, keep working.
+
+### Moving off LM Studio
+
+LM Studio keeps its API keys in
+`~/.lmstudio/.internal/permissions-store.json` as hashes in the same scheme as
+the key file, so they can be imported as they are. Clients keep their keys, and
+no plaintext key is needed. Do all of this on the router's host.
+
+1. Back up the config with `cp -p` (the copy holds any plaintext keys). Keep a
+   copy of the current binary under a name of its own: `scripts/deploy.sh`
+   overwrites `.prev` on every run.
+2. Upgrade the router with the config unchanged, and check it is healthy.
+3. Import, first as a dry run:
+   ```sh
+   K=$HOME/.config/llm-router/keys.json
+   P=$HOME/.lmstudio/.internal/permissions-store.json
+   llm-router keys import-lmstudio --file "$K" --from "$P" --dry-run
+   llm-router keys import-lmstudio --file "$K" --from "$P"
+   ```
+4. Add the keys LM Studio does not hold, such as router-only ones in
+   `client_api_keys`, with `keys add --label <name> --stdin`. Feed it from a
+   `0600` file, never from the command line. Check the result with `keys list`
+   and `keys check --stdin`.
+5. Add `client_key_file` to the config, **keeping the verifier**. Look for
+   `reloaded: ... keys: N in key file` in the log.
+6. Remove from `client_api_keys` every key that `keys check` accepts. The static
+   list is asked first, so those keys would otherwise never reach the key file.
+7. Once clients have made requests, see in the [audit log](#audit-log) which
+   source accepted each. All should say `key_file`. A `verifier` hit means that
+   key is missing from the key file or differs there.
+   ```sh
+   jq -r 'select(.auth) | "\(.auth) \(.key)"' audit-*.jsonl | sort | uniq -c
+   ```
+8. When every active key has shown `key_file`, remove `client_key_verifier`.
+   **At once** check that a request with no key and one with a made-up key both
+   get `401`. If either does not, restore the backup.
+
+From then on, keys created or revoked in LM Studio no longer affect the router.
+Leave LM Studio's file as it is: it is your way back.
+
+**Rolling back.**
+
+- **Keys misbehave:** restore the config backup. It hot-reloads and brings back
+  the verifier and static keys, with no binary change. Keys that exist only in
+  the key file stop working.
+- **The binary misbehaves:** order matters. **First** remove `client_key_file`
+  from the config (restore the backup) and wait for `reloaded:`. **Only then**
+  put the old binary back, by copying it to a temporary name and renaming it
+  over the current one, and restart. An old binary rejects `client_key_file` at
+  startup and crash-loops, taking every tier down.
+
+### Verifier
+
+```json
 "client_key_verifier": {
   "base_url": "http://127.0.0.1:12346/v1",
   "ttl_seconds": 300,
@@ -243,25 +417,58 @@ ones with no auth of their own.
 }
 ```
 
-- **`client_api_keys`** is a static list, compared in constant time. Give each
-  client its own key, so one machine can be revoked without reissuing keys to
-  everyone. The static list also keeps known clients working when the verifier
-  is down. `client_api_key` and `client_api_key_env` are single-key
-  alternatives.
-- **`client_key_verifier`** lets a backend that owns keys decide. LM Studio
-  does not store its API keys anywhere a file parser can read. So for an
-  unrecognised key, the router makes one `GET /models` call to the verifier
-  with that bearer token, and a `200` means the key is genuine. Results are
-  cached by key hash, never in plaintext. The cache is bounded, and it is
-  cleared all at once when full, so an internet brute force cannot grow it.
-  - A key **revoked** at the verifier keeps working until its cache entry
-    expires (`ttl_seconds`).
-  - The verifier decides who may use the router, so it must be loopback or
-    otherwise trusted.
+For a key that neither the static list nor the key file accepts, the router
+makes one `GET /models` call to the verifier with that bearer token, and a `200`
+means the key is genuine. Results are cached by key hash, never in plaintext.
+The cache is bounded, and it is cleared all at once when full, so an internet
+brute force cannot grow it.
 
-Set at least one of these whenever the router is reachable from outside the
-host, for example through a tunnel. With neither, the router is
-unauthenticated.
+- A key **revoked** at the verifier keeps working until its cache entry expires
+  (`ttl_seconds`).
+- The verifier decides who may use the router, so it must be loopback or
+  otherwise trusted.
+
+LM Studio does not need to be a verifier: its stored hashes can be
+[imported](#moving-off-lm-studio) instead.
+
+### Open mode
+
+For a **fully trusted environment only**, the router can run with no keys at
+all. You have to say so; an absence of keys never does it:
+
+```json
+"allow_unauthenticated": true
+```
+
+Every request is then accepted, with or without a key, including `/_tiers`,
+which shows what the tier names hide. Audit records say `"auth": "open"`, and
+startup and every reload log
+`WARNING: allow_unauthenticated is set, no API key is required`.
+
+- The flag together with `client_api_key`, `client_api_key_env`,
+  `client_api_keys`, `client_key_file` or `client_key_verifier` is refused, so a
+  leftover flag never silently disables keys.
+- Without the flag, a config with none of those five is refused.
+
+**Upgrading an install that runs with no keys.** Earlier versions ran such a
+config open; it is now refused. The usual order is reversed, because the old
+binary rejects the new field at startup and the new binary rejects a config
+without it:
+
+1. While the old binary is still running, add `"allow_unauthenticated": true`.
+   It refuses that reload, which is harmless.
+2. Swap in the new binary and restart (`scripts/deploy.sh` does both).
+3. If the deploy rolls back, remove the flag at once: the old binary cannot
+   start with it. Remove it before any later rollback too.
+
+To start requiring keys instead, add `client_api_keys` before you upgrade. Both
+versions accept it.
+
+**Check `client_api_key_env` too.** If it is the only credential setting and the
+variable it names is unset or empty, the install used to run open. It now loads,
+but rejects every request and logs a warning. `/healthz` still answers, so a
+deploy does not roll back. Set the variable, or remove the setting and follow
+the steps above.
 
 ## Endpoints
 
@@ -299,15 +506,19 @@ because with bodies turned on the log holds everything everyone typed.
 ```json
 {"ts":"2026-10-09T07:37:48-04:00","method":"POST","path":"/v1/chat/completions",
  "remote":"127.0.0.1:58588","key":"sk-lm-AbCdEfGh","label":"alice (laptop agent)",
- "user_agent":"curl/8.7.1","req_bytes":150,"tier":"fast",
+ "auth":"key_file","user_agent":"curl/8.7.1","req_bytes":150,"tier":"fast",
  "backend":"http://127.0.0.1:8123/v1","backend_model":"some-org/Mid-Model-27B",
  "resp_bytes":6855,"status":200,"outcome":"ok","ms":18454,
  "request":{"model":"fast","messages":[{"role":"user","content":"..."}]}}
 ```
 
-- **`key` is the key ID only:** the non-secret half of `sk-lm-<id>:<secret>`.
-  Other key formats are reduced to a short hash. **The secret is never
-  written.**
+- **`key` is the key ID only:** everything before the first `:`, such as
+  `sk-lm-<id>` for `sk-lm-<id>:<secret>`. A key with no `:` is reduced to a
+  short hash. **The secret is never written.** The key file uses the same ID.
+- **`auth`** says what accepted the request: `static`, `key_file`, `verifier`,
+  or `open` in [open mode](#open-mode). A rejected request has none.
+- **`label`** comes from `client_labels`, or failing that from the key file's
+  `label`.
 - **`forwarded_for`** is recorded beside `remote`, because behind a tunnel every
   caller looks like loopback.
 - **Rejections are recorded** with the key ID that was tried and where it came
@@ -355,8 +566,9 @@ jq -s 'group_by(.tier)[] | {tier: .[0].tier, calls: length, ms: (map(.ms)|add/le
 
 ## Operational notes
 
-- **A bad edit is refused.** The router logs `reload REFUSED, keeping previous
-  routing` and carries on with the last good table.
+- **A bad edit is refused,** to the config or the key file. The router logs
+  `reload REFUSED, keeping previous routing` and carries on with the last good
+  routing and keys.
 - **Dead backends fail fast,** in milliseconds, with an error naming the tier
   and the backend. The alternative, a caller sitting through its own full
   timeout, is the failure this is built to avoid.
@@ -396,8 +608,8 @@ Notes from running it:
 - **Give each oMLX instance its own model directory.** oMLX loads any model it
   finds under `--model-dir`, so a shared parent directory lets a request to one
   port pull a second model into memory.
-- **Keep the verifier running** even when it has no model loaded. If it is
-  down, only the static keys work.
+- **If you use a verifier, keep it running** even when it has no model loaded.
+  If it is down, only static and key-file keys work.
 
 On macOS, run it as a LaunchAgent with `KeepAlive`:
 

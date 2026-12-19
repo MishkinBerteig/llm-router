@@ -29,9 +29,16 @@ usernames or real people's names. Host-specific settings live in the gitignored
   touched by a deploy. The tier map hot-reloads. The timeouts need a restart.
 - **Ordering rule.** An old binary rejects unknown config fields, and at startup
   that is fatal (a `KeepAlive` crash loop that takes every tier down). So deploy
-  the new binary **before** adding `kind`, tier `log_bodies`, `context_length` or `max_upload_bytes` to the live
+  the new binary **before** adding `kind`, tier `log_bodies`, `context_length`,
+  `max_upload_bytes`, `client_key_file` or `allow_unauthenticated` to the live
   config, and remove them from the live config **before** rolling the binary
   back. On a hot reload an old binary only refuses the edit, which is harmless.
+- **The one reversal: upgrading an open install** (no credential setting at
+  all). The new binary refuses that config without `allow_unauthenticated`, so
+  add the flag while the old binary is still running (it refuses the reload,
+  harmlessly), then run `deploy.sh`, which swaps the binary and restarts. If it
+  rolls back, remove the flag at once: the old binary cannot start with it.
+  Remove it before any later rollback too.
 
 ## Commits
 - Commit straight to `main` and push. No branches.
